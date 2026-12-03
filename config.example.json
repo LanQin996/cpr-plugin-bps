@@ -1,3 +1,4 @@
 {
+  "transport": "websocket",
   "accounts": []
 }

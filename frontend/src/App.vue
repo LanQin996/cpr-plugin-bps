@@ -1,12 +1,15 @@
 <script setup lang="ts">
-import { ZButton, ZCheckbox, ZConfigProvider, ZDialog, ZFormItem, ZInput, ZTag, ZTextarea } from '@codex-proxy/ui'
+import { ZButton, ZCheckbox, ZConfigProvider, ZDialog, ZFormItem, ZInput, ZRadio, ZTag, ZTextarea } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
 import { ArrowUpRight, CircleCheck, KeyRound, Plus, RefreshCw, Unplug } from '@lucide/vue'
 import { useAccounts } from './useAccounts'
 import { accountLabel } from './api'
+import type { Transport } from './api'
 
 defineProps<{ preview: boolean }>()
-const { snapshot, loading, busy, reloadRequired, error, notice, dialog, modelsDialog, hostDialog, selectedGroups, selectedAccounts, effectiveAccounts, byGroup, toggleGroup, toggleAccount, clearSelection, saveSelection, selected, adding, mode, label, modelsText, prompt, stage, expired, fileName, fileContent, dialogError, refresh, open, resume, poll, login, readFile, importFile, openAuthorization, copyCode, logout, editModels, saveModels } = useAccounts()
+const { snapshot, transportDraft, saveTransport, loading, busy, reloadRequired, error, notice, dialog, modelsDialog, hostDialog, selectedGroups, selectedAccounts, effectiveAccounts, byGroup, toggleGroup, toggleAccount, clearSelection, saveSelection, selected, adding, mode, label, modelsText, availableModelSuggestions, addModel, prompt, stage, expired, fileName, fileContent, dialogError, refresh, open, resume, poll, login, readFile, importFile, openAuthorization, copyCode, logout, editModels, saveModels } = useAccounts()
+const transportLabels: Record<Transport, string> = { websocket: 'WebSocket', http_sse: 'HTTP / SSE' }
+const transports: Transport[] = ['websocket', 'http_sse']
 function expiry(value?: number | null) { return value ? `${new Date(value * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '未提供有效期' }
 </script>
 
@@ -26,6 +29,16 @@ function expiry(value?: number | null) { return value ? `${new Date(value * 1000
       </div>
       <div v-if="error" role="alert" class="rounded-z bg-z-error-container px-4 py-3 text-z-sm text-z-error-on-container">{{ error }}</div>
       <div v-if="notice" role="status" class="flex items-center gap-2 text-z-sm text-z-success-text"><CircleCheck class="size-4 shrink-0" />{{ notice }}</div>
+      <section class="flex flex-wrap items-end justify-between gap-3 rounded-z-card bg-z-bg-container px-5 py-4 shadow-z-card">
+        <div>
+          <h2 id="transport-heading" class="m-0 text-z-base font-emphasis">BPS 上游传输</h2>
+          <p class="mb-3 mt-1 text-z-sm text-z-text-secondary">当前使用 {{ transportLabels[snapshot.transport] }}，适用于此实例的全部 BPS 账号</p>
+          <div role="radiogroup" aria-labelledby="transport-heading" class="flex flex-wrap gap-x-5 gap-y-2">
+            <ZRadio v-for="transport in transports" :key="transport" :model-value="transportDraft" :value="transport" name="bps-transport" :label="transportLabels[transport]" :disabled="busy || loading || reloadRequired" @update:model-value="transportDraft = transport" />
+          </div>
+        </div>
+        <ZButton size="small" :disabled="busy || loading || reloadRequired || transportDraft === snapshot.transport" @click="saveTransport">保存传输</ZButton>
+      </section>
       <section v-if="snapshot.onboarding" class="flex flex-wrap items-center justify-between gap-3 rounded-z-card bg-z-warning-container px-4 py-3 text-z-warning-on-container">
         <div><div class="font-emphasis">{{ snapshot.onboarding.label }} · 接入尚未完成</div><div class="mt-1 text-z-sm">可以继续浏览器授权或恢复账号接入，不需要重新填写配置</div></div>
         <ZButton :disabled="busy" @click="resume">继续接入</ZButton>
@@ -90,6 +103,9 @@ function expiry(value?: number | null) { return value ? `${new Date(value * 1000
       <ZDialog v-model="modelsDialog" title="模型设置" description="仅修改当前账号的模型，不改变其他账号或 Key 权限" :width="480" :close-on-click-modal="!busy">
         <div v-if="dialogError" role="alert" class="mb-3 text-z-error-text">{{ dialogError }}</div>
         <ZFormItem label="模型 ID，每行一个"><ZTextarea v-model="modelsText" :rows="5" :disabled="busy" aria-label="模型 ID，每行一个" /></ZFormItem>
+        <div v-if="availableModelSuggestions.length" class="mt-2 flex flex-wrap gap-2">
+          <ZButton v-for="model in availableModelSuggestions" :key="model" size="small" :disabled="busy" @click="addModel(model)">添加 {{ model }}</ZButton>
+        </div>
         <template #footer><ZButton :disabled="busy" @click="modelsDialog = false">取消</ZButton><ZButton type="primary" :loading="busy" @click="saveModels">保存</ZButton></template>
       </ZDialog>
       </fieldset>

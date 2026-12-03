@@ -1,23 +1,24 @@
-//! 原生 BPS WebSocket 出站、控制帧过滤、取消和唯一终态回收
+//! 受管 BPS 出站，HTTP/SSE 与 WebSocket 共用响应转换和连接回收
 
 use crate::{
     Config, MAX_EVENT_BYTES, auth,
-    config::invalid,
+    config::{RESPONSES_PATH, Transport, invalid},
     events::{Events, failure_event},
     protocol::{self, Prepared, ReplayCache},
+    sse::SseStream,
 };
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
         model::facts::ResponseObservation,
         upstream_adapter::{
-            BuiltinProvider, UpstreamAdapterEvent, UpstreamAdapterRequest,
+            BuiltinProvider, UpstreamAdapterEvent, UpstreamAdapterRequest, UpstreamHttpRequest,
             UpstreamWebSocketRequest, WebSocketMessageKind,
         },
     },
     client::{
-        Empty, PullResponseFuture, PullResponseStream, ResponseStream, TypedCall, TypedReply,
-        UpstreamWebSocket, UpstreamWebSocketUpgrade,
+        Empty, HostClient, HostHttpBody, PullResponseFuture, PullResponseStream, ResponseStream,
+        TypedCall, TypedReply, UpstreamWebSocket, UpstreamWebSocketUpgrade,
     },
 };
 use serde_json::{Value, json};
@@ -91,13 +92,7 @@ pub async fn execute(
         session
     ])
     .to_string();
-    let mut prepared =
-        protocol::prepare(&call.payload, &call.request.upstream_model, &scope, replay)?;
-    let streaming = prepared.streaming;
-    let request_id = Uuid::new_v4().to_string();
-    prepared.body["basispoints_request_id"] = json!(request_id);
-    prepared.body["basispoints_resume_token"] =
-        json!(format!("resume_{}", Uuid::new_v4().simple()));
+    let prepared = protocol::prepare(&call.payload, &call.request.upstream_model, &scope, replay)?;
     let profile = client_profile();
     let mut headers = vec![
         (
@@ -115,9 +110,7 @@ pub async fn execute(
         ("x-basispoints-auth-mode".into(), b"chatgpt".to_vec()),
         ("origin".into(), b"https://bps.openai.com".to_vec()),
         ("user-agent".into(), b"Mozilla/5.0".to_vec()),
-        ("accept".into(), b"*/*".to_vec()),
     ];
-    // BPS 接受 Authorization 认证，不声明宿主受管握手禁止的 Sec-WebSocket-* 头
     headers.extend(
         profile
             .as_object()
@@ -125,10 +118,29 @@ pub async fn execute(
             .iter()
             .map(|(key, value)| (key.clone(), value.as_str().unwrap().as_bytes().to_vec())),
     );
-    let upgrade = call
-        .host
+    match config.transport {
+        Transport::WebSocket => open_websocket(&call.host, prepared, headers, profile).await,
+        Transport::HttpSse => open_http_sse(&call.host, prepared, headers).await,
+    }
+}
+
+async fn open_websocket(
+    host: &HostClient,
+    mut prepared: Prepared,
+    mut headers: Vec<(String, Vec<u8>)>,
+    profile: Value,
+) -> Result<TypedReply<Empty>, PluginFault> {
+    let request_id = Uuid::new_v4().to_string();
+    prepared.body["type"] = json!("response.create");
+    prepared.body["basispoints_request_id"] = json!(request_id);
+    prepared.body["basispoints_resume_token"] =
+        json!(format!("resume_{}", Uuid::new_v4().simple()));
+    let body = encode_request(&prepared)?;
+    // 宿主生成并校验 Sec-WebSocket-* 握手头。
+    headers.push(("accept".into(), b"*/*".to_vec()));
+    let upgrade = host
         .upstream_websocket(UpstreamWebSocketRequest {
-            path: "basispoints/api/responses".into(),
+            path: RESPONSES_PATH.into(),
             headers,
             query: vec![
                 ("bps_client_info".into(), profile.to_string()),
@@ -153,35 +165,143 @@ pub async fn execute(
             headers,
             body,
             ..
-        } => {
-            let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let retry = header(&headers, "retry-after")
-                .and_then(|v| v.parse::<u64>().ok())
-                .map(|v| v.saturating_mul(1000).min(86_400_000));
-            let mut event =
-                failure_event(doc.get("error").unwrap_or(&doc), Some(status), retry, None);
-            event.observation = Some(observation(http_version, status, &headers));
-            return Ok(TypedReply::new(Empty {})
-                .with_stream(ResponseStream::from_chunks(vec![encode(event)?])));
-        }
+        } => return rejected("websocket", http_version, status, &headers, &body),
     };
-    let body = serde_json::to_vec(&prepared.body)
-        .map_err(|_| invalid("Could not encode BPS response.create."))?;
     if let Err(error) = connection.send(WebSocketMessageKind::Text, body).await {
         let _ = connection.close().await;
         return Err(error);
     }
-    // 初始回复之后才等待输出，长推理不占用初始 RPC 的建立预算
-    Ok(
-        TypedReply::new(Empty {}).with_stream(ResponseStream::pull(Box::new(NativeStream {
-            connection,
-            prepared,
-            events: Events::new(streaming),
-            pending: VecDeque::new(),
-            observation: Some(observation(http_version, 101, &headers)),
-            ended: false,
-        }))),
+    Ok(stream(
+        Connection::WebSocket(connection),
+        prepared,
+        observation("websocket", http_version, 101, &headers),
+    ))
+}
+
+async fn open_http_sse(
+    host: &HostClient,
+    prepared: Prepared,
+    mut headers: Vec<(String, Vec<u8>)>,
+) -> Result<TypedReply<Empty>, PluginFault> {
+    headers.push(("content-type".into(), b"application/json".to_vec()));
+    headers.push(("accept".into(), b"text/event-stream".to_vec()));
+    let mut response = host
+        .upstream_http(
+            UpstreamHttpRequest {
+                method: "POST".into(),
+                path: RESPONSES_PATH.into(),
+                headers,
+                query: vec![],
+            },
+            encode_request(&prepared)?,
+        )
+        .await?;
+    if !(200..300).contains(&response.status) {
+        let body = read_rejection(&mut response.body).await;
+        return rejected(
+            "http_sse",
+            response.http_version,
+            response.status,
+            &response.headers,
+            &body,
+        );
+    }
+    let observation = observation(
+        "http_sse",
+        response.http_version,
+        response.status,
+        &response.headers,
+    );
+    if !header(&response.headers, "content-type")
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+    {
+        let _ = response.body.close().await;
+        return single_failure(
+            failure_event(
+                &json!({"code":"basispoints_protocol_error","message":"BPS HTTP did not return text/event-stream."}),
+                None,
+                None,
+                None,
+            ),
+            observation,
+        );
+    }
+    Ok(stream(
+        Connection::HttpSse(SseStream::new(response.body)),
+        prepared,
+        observation,
+    ))
+}
+
+async fn read_rejection(body: &mut HostHttpBody) -> Vec<u8> {
+    let collected = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.read().await? {
+            if bytes.len() + chunk.len() > 64 * 1024 {
+                return Ok::<_, PluginFault>(vec![]);
+            }
+            bytes.extend(chunk);
+        }
+        Ok(bytes)
+    })
+    .await;
+    let _ = body.close().await;
+    collected.ok().and_then(Result::ok).unwrap_or_default()
+}
+
+fn rejected(
+    transport: &str,
+    version: String,
+    status: u16,
+    headers: &[(String, Vec<u8>)],
+    body: &[u8],
+) -> Result<TypedReply<Empty>, PluginFault> {
+    let doc: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let mut error = doc
+        .get("error")
+        .or_else(|| doc.get("detail"))
+        .unwrap_or(&doc)
+        .clone();
+    if let Some(message) = error.as_str() {
+        error = json!({"message":message});
+    }
+    let retry = header(headers, "retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.saturating_mul(1000).min(86_400_000));
+    single_failure(
+        failure_event(&error, Some(status), retry, None),
+        observation(transport, version, status, headers),
     )
+}
+
+fn single_failure(
+    mut event: UpstreamAdapterEvent,
+    observation: ResponseObservation,
+) -> Result<TypedReply<Empty>, PluginFault> {
+    event.observation = Some(observation);
+    Ok(TypedReply::new(Empty {}).with_stream(ResponseStream::from_chunks(vec![encode(event)?])))
+}
+
+fn stream(
+    connection: Connection,
+    prepared: Prepared,
+    observation: ResponseObservation,
+) -> TypedReply<Empty> {
+    // 先返回冷流，长推理不占用初始 RPC 的建立预算。
+    let events = Events::new(prepared.streaming);
+    TypedReply::new(Empty {}).with_stream(ResponseStream::pull(Box::new(NativeStream {
+        connection,
+        prepared,
+        events,
+        pending: VecDeque::new(),
+        observation: Some(observation),
+        ended: false,
+    })))
+}
+
+fn encode_request(prepared: &Prepared) -> Result<Vec<u8>, PluginFault> {
+    serde_json::to_vec(&prepared.body).map_err(|_| invalid("Could not encode BPS request."))
 }
 
 fn header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a str> {
@@ -190,8 +310,13 @@ fn header<'a>(headers: &'a [(String, Vec<u8>)], name: &str) -> Option<&'a str> {
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .and_then(|(_, value)| std::str::from_utf8(value).ok())
 }
-fn observation(version: String, status: u16, headers: &[(String, Vec<u8>)]) -> ResponseObservation {
-    let mut value = ResponseObservation::new("websocket");
+fn observation(
+    transport: &str,
+    version: String,
+    status: u16,
+    headers: &[(String, Vec<u8>)],
+) -> ResponseObservation {
+    let mut value = ResponseObservation::new(transport);
     value.http_version = Some(version);
     value.status_code = Some(status);
     value.request_id = header(headers, "x-request-id").map(str::to_owned);
@@ -218,8 +343,53 @@ pub fn client_profile() -> Value {
     })
 }
 
+enum Connection {
+    WebSocket(UpstreamWebSocket),
+    HttpSse(SseStream),
+}
+
+impl Connection {
+    async fn read(&mut self) -> Result<Value, PluginFault> {
+        match self {
+            Self::HttpSse(stream) => stream.read().await?.ok_or_else(|| {
+                PluginFault::new(
+                    ErrorCode::Upstream,
+                    "BPS HTTP/SSE closed without a terminal event.",
+                )
+            }),
+            Self::WebSocket(socket) => {
+                let message = tokio::time::timeout(Duration::from_secs(120), socket.read())
+                    .await
+                    .map_err(|_| {
+                        PluginFault::new(
+                            ErrorCode::Timeout,
+                            "BPS WebSocket was idle for 120 seconds.",
+                        )
+                    })??;
+                let (kind, raw) = message.ok_or_else(|| {
+                    invalid("BPS WebSocket closed without a terminal event. The request was not replayed.")
+                })?;
+                if kind != WebSocketMessageKind::Text || raw.len() > MAX_EVENT_BYTES {
+                    return Err(invalid(
+                        "BPS WebSocket event is invalid or exceeds its size limit.",
+                    ));
+                }
+                serde_json::from_slice(&raw)
+                    .map_err(|_| invalid("BPS sent invalid WebSocket JSON."))
+            }
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), PluginFault> {
+        match self {
+            Self::WebSocket(socket) => socket.close().await,
+            Self::HttpSse(stream) => stream.close().await,
+        }
+    }
+}
+
 struct NativeStream {
-    connection: UpstreamWebSocket,
+    connection: Connection,
     prepared: Prepared,
     events: Events,
     pending: VecDeque<Value>,
@@ -242,25 +412,7 @@ impl NativeStream {
                     return Ok(Some(encode(event)?));
                 }
             } else {
-                let message = tokio::time::timeout(
-                    Duration::from_secs(120),
-                    self.connection.read(),
-                )
-                .await
-                .map_err(|_| {
-                    PluginFault::new(
-                        ErrorCode::Timeout,
-                        "BPS WebSocket was idle for 120 seconds. The request was not replayed.",
-                    )
-                })??;
-                let (kind,raw) = message.ok_or_else(||invalid("BPS WebSocket closed without a terminal event. The request was not replayed."))?;
-                if kind != WebSocketMessageKind::Text || raw.len() > MAX_EVENT_BYTES {
-                    return Err(invalid(
-                        "BPS WebSocket event is invalid or exceeds its size limit.",
-                    ));
-                }
-                let data: Value = serde_json::from_slice(&raw)
-                    .map_err(|_| invalid("BPS sent invalid WebSocket JSON."))?;
+                let data = self.connection.read().await?;
                 // 先检查响应身份，再释放由终态重建的客户端工具事件
                 self.events.check_identity(&data)?;
                 self.pending.extend(self.prepared.transform(data)?);

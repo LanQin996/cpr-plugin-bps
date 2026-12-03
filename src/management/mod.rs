@@ -29,6 +29,7 @@ pub fn registration() -> ManagementRegistration {
             ("POST", "api/onboarding/poll"),
             ("POST", "api/onboarding/import"),
             ("POST", "api/models"),
+            ("POST", "api/transport"),
             ("POST", "api/accounts/use-host"),
             ("POST", "api/accounts/selection"),
             ("POST", "api/accounts/detach"),
@@ -133,7 +134,7 @@ async fn snapshot(
     }
     let directory = selection::with_accounts(call, host_accounts).await?;
     Ok(
-        json!({"accounts":accounts,"hostAccounts":directory.accounts,"hostGroups":directory.groups,"hostSelection":selection::saved(config),"defaultModel":DEFAULT_MODEL,"onboarding":onboarding::snapshot(config,&call.host).await?}),
+        json!({"accounts":accounts,"hostAccounts":directory.accounts,"hostGroups":directory.groups,"hostSelection":selection::saved(config),"defaultModel":DEFAULT_MODEL,"transport":config.transport,"onboarding":onboarding::snapshot(config,&call.host).await?}),
     )
 }
 
@@ -163,6 +164,19 @@ async fn post(config: &Config, call: &TypedCall<ManagementRequest>) -> Result<Va
         return Err(invalid("管理请求必须是 JSON 对象"));
     }
     match call.request.path.as_str() {
+        "api/transport" => {
+            publication::require_admin(call)?;
+            let mut next = config.clone();
+            next.transport = serde_json::from_value(body["transport"].clone())
+                .map_err(|_| invalid("上游传输必须为 WebSocket 或 HTTP / SSE"))?;
+            publish(
+                config,
+                &next,
+                call,
+                json!({"status":"saved","message":"上游传输已保存"}),
+            )
+            .await
+        }
         "api/accounts/selection" => selection::apply(config, call, &body).await,
         "api/accounts/use-host" => {
             publication::require_admin(call)?;

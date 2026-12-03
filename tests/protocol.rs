@@ -44,6 +44,19 @@ fn manifest_builds_native_account_scoped_capabilities() {
     assert_eq!(registration.adapters[0].base_url, "https://bps.openai.com/");
     assert_eq!(registration.adapters[0].account_ids, vec!["acct1"]);
     assert_eq!(registration.adapters[0].transport.as_str(), "websocket");
+    let http = Config::parse(
+        json!({"transport":"http_sse","accounts":[{"accountId":"acct1","models":["m"]}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        http.registration().adapters[0].transport.as_str(),
+        "http_sse"
+    );
+    assert_eq!(
+        http.registration().adapters[0].id,
+        registration.adapters[0].id
+    );
+    assert!(plugin(http).is_ok());
     assert_eq!(config.catalog().models[0].adapter_id, "bps-0");
     assert!(plugin(config).is_ok());
     assert_eq!(manifest().unwrap().plugin_id().unwrap(), "local.bps");
@@ -63,6 +76,7 @@ fn manifest_builds_native_account_scoped_capabilities() {
     }
     for config in [
         json!({"bridges":[]}),
+        json!({"transport":"http_json"}),
         json!({"accounts":[{"accountId":"acct1","models":[]}]}),
         json!({"accounts":[{"accountId":"acct1","models":["m","m"]}]}),
         json!({"accounts":[{"accountId":"acct1","models":["m"]},{"accountId":"acct1","models":["m"]}]}),
@@ -115,6 +129,7 @@ fn unsupported_request_semantics_fail_before_network() {
         json!({"generate":false}),
         json!({"input":[{"type":"item_reference","id":"x"}]}),
         json!({"reasoning":{"mode":"other"}}),
+        json!({"parallel_tool_calls":"true"}),
     ] {
         let mut request = json!({"input":"hello"});
         request
@@ -130,6 +145,154 @@ fn unsupported_request_semantics_fail_before_network() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn gpt_62_uses_exact_model_and_does_not_remap_reasoning_tiers() {
+    let config = Config::parse(json!({
+        "accounts": [{"accountId":"acct","models":["gpt-6-astra","gpt-6.2-astra","gpt-6.2-sol"]}]
+    }))
+    .unwrap();
+    for model in config.catalog().models {
+        let efforts = model.presentation.supported_reasoning_efforts;
+        if model.id == "gpt-6-astra" {
+            assert_eq!(efforts, ["low", "medium", "high", "xhigh"]);
+        } else {
+            assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max"]);
+        }
+        assert_eq!(
+            model.presentation.default_reasoning_effort.as_deref(),
+            Some("medium")
+        );
+    }
+    for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+        for effort in ["low", "medium", "high", "xhigh", "max", "ultra"] {
+            let request = json!({"input":"hello","reasoning":{"effort":effort}});
+            let result = protocol::prepare(
+                request.to_string().as_bytes(),
+                model,
+                "id",
+                Default::default(),
+            );
+            if effort == "ultra" {
+                assert!(result.is_err());
+            } else {
+                let p = result.unwrap();
+                assert_eq!(p.body["model"], model);
+                assert_eq!(p.body["reasoning_effort"], effort);
+            }
+        }
+        let history = br#"{"input":[{"type":"configuration_update","reasoning":{"effort":"max"}},{"role":"user","content":"hello"}]}"#;
+        let p = protocol::prepare(history, model, "id", Default::default()).unwrap();
+        assert_eq!(p.body["reasoning_effort"], "max");
+    }
+    let legacy = prepared(json!({"reasoning":{"effort":"max"}}));
+    assert_eq!(legacy.body["reasoning_effort"], "xhigh");
+}
+
+#[test]
+fn live_web_search_preserves_history_and_rejects_unsupported_constraints() {
+    let search = json!({"type":"web_search_call","id":"ws1","status":"completed","action":{"type":"search","query":"example","sources":[{"type":"url","url":"https://example.test/"}]}});
+    let mut p = prepared(json!({
+        "tools":[{"type":"web_search","external_web_access":true,"search_context_size":"medium","search_content_types":["text"]}],
+        "input":[{"role":"user","content":"search"},search,{"role":"user","content":"follow up"}]
+    }));
+    assert!(p.body.get("tools").is_none());
+    assert_eq!(p.body["input"][2], search);
+    assert!(p.body.to_string().contains("Live web search is enabled"));
+    assert_eq!(
+        p.transform(completed(vec![search.clone()])).unwrap()[0]["response"]["output"][0],
+        search
+    );
+
+    for tool in [
+        json!({"type":"web_search","filters":{"allowed_domains":["example.test"]}}),
+        json!({"type":"web_search","user_location":{"country":"GB"}}),
+        json!({"type":"web_search","search_context_size":"high"}),
+        json!({"type":"web_search","search_content_types":["text","image"]}),
+        json!({"type":"web_search","external_web_access":"yes"}),
+        json!({"type":"web_search_preview"}),
+    ] {
+        let request = json!({"input":"search","tools":[tool]});
+        assert!(
+            protocol::prepare(
+                request.to_string().as_bytes(),
+                "m",
+                "id",
+                Default::default()
+            )
+            .is_err()
+        );
+    }
+    let conflict = json!({
+        "tools":[{"type":"web_search","external_web_access":false}],
+        "input":[{"type":"additional_tools","tools":[{"type":"web_search"}]}]
+    });
+    assert!(
+        protocol::prepare(
+            conflict.to_string().as_bytes(),
+            "m",
+            "id",
+            Default::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn cached_disabled_and_undeclared_search_never_expose_upstream_search() {
+    let search = json!({"type":"web_search_call","id":"ws1","status":"completed"});
+    for request in [
+        json!({}),
+        json!({"tools":[{"type":"web_search","external_web_access":false}]}),
+        json!({"tool_choice":"none","tools":[{"type":"web_search"}]}),
+    ] {
+        let mut p = prepared(request);
+        assert!(p.body.to_string().contains("Native web search is disabled"));
+        for event in [
+            json!({"type":"response.web_search_call.searching","item_id":"ws1"}),
+            json!({"type":"response.output_item.added","output_index":0,"item":search}),
+            json!({"type":"response.output_item.done","output_index":0,"item":search}),
+            json!({"type":"response.created","response":{"id":"r1","output":[search]}}),
+            completed(vec![search.clone()]),
+        ] {
+            assert!(p.transform(event).is_err());
+        }
+    }
+}
+
+#[test]
+fn parallel_tool_calls_respects_request_and_preserves_raw_custom_input() {
+    let function = native("safe", json!({"value":2}));
+    let patch = "*** Begin Patch\r\n*** End Patch\r\n";
+    let mut custom = native(
+        "run_officejs",
+        json!({"summary":"codex2api.custom/apply_patch","code":patch}),
+    );
+    custom["id"] = json!("fc_other");
+    custom["call_id"] = json!("call2");
+    for parallel in [true, false] {
+        let mut p = prepared(json!({
+            "parallel_tool_calls":parallel,
+            "tools":[{"type":"function","name":"safe"},{"type":"custom","name":"apply_patch"}]
+        }));
+        assert!(p.body.get("parallel_tool_calls").is_none());
+        assert_eq!(
+            p.transform(created()).unwrap()[0]["response"]["parallel_tool_calls"],
+            parallel
+        );
+        let result = p.transform(completed(vec![function.clone(), custom.clone()]));
+        if parallel {
+            let events = result.unwrap();
+            let response = &events.last().unwrap()["response"];
+            assert_eq!(response["parallel_tool_calls"], true);
+            assert_eq!(response["output"][0]["name"], "safe");
+            assert_eq!(response["output"][1]["type"], "custom_tool_call");
+            assert_eq!(response["output"][1]["input"], patch);
+        } else {
+            assert!(result.is_err());
+        }
     }
 }
 

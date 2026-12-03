@@ -8,7 +8,7 @@ impl Prepared {
     pub fn transform(&mut self, mut data: Value) -> Result<Vec<Value>, PluginFault> {
         let object = data
             .as_object_mut()
-            .ok_or_else(|| error("Invalid BPS WebSocket JSON event."))?;
+            .ok_or_else(|| error("Invalid BPS JSON event."))?;
         object.remove("basispoints_replay_cursor");
         let kind = text(&data["type"]).to_owned();
         if kind.is_empty()
@@ -17,7 +17,7 @@ impl Prepared {
                 .bytes()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'_')
         {
-            return Err(error("Invalid BPS WebSocket event type."));
+            return Err(error("Invalid BPS event type."));
         }
         match kind.as_str() {
             "basispoints.response.resume_token"
@@ -32,7 +32,19 @@ impl Prepared {
             _ => {}
         }
         if kind != "error" && !kind.starts_with("response.") {
-            return Err(error("Unexpected BPS WebSocket event type."));
+            return Err(error("Unexpected BPS event type."));
+        }
+        if !self.tools.live_web_search()
+            && (kind.starts_with("response.web_search_call.")
+                || data["item"]["type"] == "web_search_call"
+                || data
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|output| {
+                        output.iter().any(|item| item["type"] == "web_search_call")
+                    }))
+        {
+            return Err(error("BPS returned web search without client permission."));
         }
         if kind.starts_with("response.function_call_arguments.")
             || kind.starts_with("response.custom_tool_call_input.")
@@ -74,6 +86,13 @@ impl Prepared {
                 let output = response["output"]
                     .as_array()
                     .ok_or_else(|| error("BPS completed response is missing output."))?;
+                if !self.parallel_tool_calls
+                    && output.iter().filter(|item| is_tool(item)).nth(1).is_some()
+                {
+                    return Err(error(
+                        "BPS returned parallel client tool calls for a serial request.",
+                    ));
+                }
                 let mut remaining = self.pending_tools.clone();
                 let mut translated = vec![];
                 let mut cache_writes = vec![];
@@ -111,7 +130,6 @@ impl Prepared {
                     }
                 }
                 response["output"] = json!(translated);
-                response["parallel_tool_calls"] = json!(false);
             } else if let Some(output) = response["output"].as_array() {
                 response["output"] = json!(
                     output
@@ -121,6 +139,7 @@ impl Prepared {
                         .collect::<Vec<_>>()
                 );
             }
+            response["parallel_tool_calls"] = json!(self.parallel_tool_calls);
             response["reasoning"] = json!({"effort":self.effort});
         } else if kind == "response.completed" {
             return Err(error("BPS completion is missing its terminal response."));

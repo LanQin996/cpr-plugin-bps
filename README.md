@@ -1,9 +1,9 @@
 # CPR BPS 原生插件
 
-将 `bps-local-public` 的默认 BPS WebSocket 生成链路移植到 Rust 插件，直接连接 BPS。**不依赖 Go、`bps-local`、本地 HTTP 服务或其他桥接进程。**
+Rust 原生插件，使用宿主受管的 WebSocket 或 HTTP/SSE 直接连接 BPS。**不依赖 Go、`bps-local`、本地 HTTP 服务或其他桥接进程。**
 
 ```text
-Responses 客户端 → Codex Proxy RS → 本插件 → BPS WebSocket
+Responses 客户端 → Codex Proxy RS → 本插件 → BPS（WebSocket / HTTP/SSE）
                       │              │
                   Key / ACL / 租约   请求编码、工具转换、OAuth
                   计量 / 代理        事件校验、历史回放
@@ -11,26 +11,25 @@ Responses 客户端 → Codex Proxy RS → 本插件 → BPS WebSocket
 
 ## 实现范围
 
-- 原生 BPS `response.create`、Excel 客户端 profile、Authorization 认证、请求 ID 和 resume token
+- HTTP `POST` + SSE 与 WebSocket `response.create` 可切换，共用 Excel 客户端 profile 和 OAuth 认证
 - 优先复用宿主已有 OpenAI OAuth 账号，无需重新登录，沿用原账号代理和宿主凭据刷新
-- 安装即启用，管理页面提供宿主账号选择、模型设置和取消接入
+- 安装即启用，管理页面提供宿主账号选择、模型设置、取消接入和上游传输切换
 - 独立 BPS 设备授权、PKCE 验证和 OAuth 文件导入作为可选备用方式
 - 多账号：按所选账号和模型接入，不改变现有 Key 权限
 - Responses 文本、完整历史、加密推理状态、配置更新、HTTPS 图片输入
 - function/custom/namespace 工具目录、`run_officejs` 信封、原生 `update_plan` 适配
+- 按请求启用 BPS 原生文本网页搜索，保留搜索事件、来源和引用；支持 `parallel_tool_calls`
 - 工具调用只交回客户端，不执行 OfficeJS、Shell 或任何工具代码
 - 工具终态校验、按 Key/账号/凭据版本/会话隔离的有界原生回放缓存
 - `json_object` / `json_schema`：先缓冲最终文本，再校验和重建事件；不是上游 constrained decoding
 - 流式 SSE 与 `stream:false` 最终 JSON、用量/缓存/推理 Token、唯一终态与连接回收
 - BPS 控制帧、私有 cursor 过滤；握手拒绝、流内失败、断连与取消不自动重放
 
-当前版本对齐原项目默认 **WS** 路径，不包含独立 CLI 的本地 HTTP 服务器、启动脚本、legacy SSE transport、实验性 ARC 初始化、图像中继托管或协议诊断命令。
-
 ## 兼容要求
 
 - 宿主声明范围：`>=3.33.0, <4.0.0`；还需支持清单 v2、RPC v7、`upstream_adapter` v5、`model_catalog` v2
 - SDK 和打包 CLI 固定于 `codex-proxy-rs` 提交 `9b4a042be5c96e66e635d5af76047e9e3cbee462`
-- 安装包平台：Linux x86_64、Linux aarch64、macOS aarch64，以包内 target 为准
+- GitHub Release 安装包平台为 Linux x86_64、Linux aarch64，以包内 target 为准
 - Windows 可编译和测试源码，但当前官方宿主打包合同不支持 Windows 安装包
 
 Issue #278 发布时的 `v3.14.0` 不等于当前插件合同。本插件没有宣称兼容早期 RPC。
@@ -55,13 +54,21 @@ v0.2.3 修复保存成功后使用旧页面版本读取状态引发的“插件�
 
 宿主 OAuth 可以尝试 BPS，但 BPS 是否接受其 app/scope、账号和模型权限仍以真实返回为准。授权被拒绝时显示上游原因，不自动跳转登录或覆盖原账号。切换到 BPS 后建议新建会话，不能复用原通道的 `previous_response_id`。
 
-WebSocket 握手使用 BPS 已验证支持的 Authorization 认证，不设置 `Sec-WebSocket-*` 头，由宿主生成和校验 Upgrade。v0.2.2 修复旧版手动附加子协议头导致的本地 `400 invalid_request`。连接修复不改变上游访问限制，若 BPS 返回 `request_rejected`，保留原始错误，不自动重连、换号或重放。
+### BPS 上游传输
+
+在 **BPS 账号管理 → BPS 上游传输** 选择 **WebSocket** 或 **HTTP / SSE**，再点 **保存传输**。设置覆盖当前插件实例的所有 BPS 账号，保存后从宿主页面右上角刷新可继续管理。也可在实例配置中设置 `"transport": "http_sse"` 或 `"transport": "websocket"`，缺省使用 WebSocket，以兼容已有实例。
+
+两种传输使用相同的账号、代理、模型、历史和工具协议。客户端仍调用宿主 `/v1/responses`，可按需选择流式 SSE 或 `stream:false`。HTTP/SSE 使用 JSON POST，按需读取上游事件流。WebSocket 使用由宿主管理的 Upgrade，并为每次生成附加独立的请求 ID 和 resume token。
+
+传输固定于本次执行，插件不会在失败后切换传输或重放。HTTP 200 和 WebSocket 101 表示连接已建立，生成仍需要有效的 Responses 终态。上游 HTTP 拒绝保留实际状态，SSE 流内失败、无终态断流和取消均按失败处理。
 
 ### 独立 BPS 授权（可选）
 
 需要独立 Excel/BPS OAuth 时，选择 **独立 BPS 授权 → 获取设备码**，然后在浏览器完成授权。插件会自动检查授权结果、创建宿主占位账号并接入。也可选择 **导入文件**，直接选择独立 BPS OAuth JSON，不需要粘贴 JSON 或填写账号 ID。
 
 独立账号名称可选，默认模型预填原项目示例 `gpt-6-astra`，不是权限探测结果。两种模式都可在“模型设置”填写自己有权使用的模型，每行一个。最多接入 256 个账号，其中独立 OAuth 最多 16 个，每个账号最多 16 个模型。相同凭据来源和模型列表的账号共用适配声明，最多 16 种组合，注册和目录各不超过 64 KiB。
+
+已接入的账号可在 **模型设置** 中添加 `gpt-6.2-astra` 和 `gpt-6.2-sol`。这两个模型支持 `low`、`medium`、`high`、`xhigh` 和 `max`，默认 `medium`。插件原样发送模型 ID 和 `max` 档，`ultra` 会被拒绝。账号权限和 BPS 是否接受 `max` 以实际响应为准。
 
 授权成功会自动保存当前插件配置，页面显示接入结果，继续管理前从宿主页头刷新。如果授权已保存但接入未完成，点击“继续接入”可恢复，不会重新创建已记录的宿主账号。创建结果未知时只查询匹配操作的账号，不盲目重复创建。
 
@@ -73,7 +80,7 @@ Key 的现有分组权限不会自动放宽。如果某个 Key 仅绑定固定�
 
 ### 代理
 
-生成请求通过 `host.upstream.websocket.*`，使用所选宿主账号的代理和部署默认出口，代理失败不回退直连。设备授权通过宿主受管 HTTP，使用部署默认出口。两者可能不同，需分别确保可访问对应站点。
+生成请求经 `host.upstream.websocket.*` 或 `host.upstream.http.*`，优先使用所选宿主账号的代理，未绑定代理时使用部署默认出口。代理失败不回退直连。设备授权使用部署默认出口。
 
 ## CLI 登录（可选）
 
@@ -116,11 +123,13 @@ curl -N "$CPR_BASE_URL/v1/responses" \
 其他限制：
 
 - BPS 内部接口及模型权限可能变化；OAuth 成功、WS 握手 101、HTTP 200 都不是生成成功，必须检查终态
-- `tool_choice` 仅支持 `auto` / `none`；已知 hosted tools 会被省略并在协议提示中说明，不会伪装执行
+- `tool_choice` 支持 `auto` / `none`。声明 `{"type":"web_search","external_web_access":true}` 或省略 `external_web_access` 可启用 BPS 服务端文本搜索。插件保留上游提供的搜索事件、来源、引用和后续请求提交的搜索历史
+- `external_web_access:false` 按搜索关闭处理。域名过滤、地理位置、非默认搜索上下文和图片搜索会返回参数错误。搜索关闭时，上游若返回搜索事件或搜索结果项，插件会终止转发
+- `parallel_tool_calls:true` 允许本轮返回多个独立客户端工具调用。未指定时沿用串行模式，每轮最多返回一个客户端工具调用。其余已知但未接入的托管工具会在协议提示中说明
 - 图片仅支持无嵌入凭据的 HTTPS URL；不支持 data/base64、文件 ID、原始图片托管
-- reasoning 支持 low/medium/high/xhigh；minimal/none 降为 low，max/ultra 等归为 xhigh，与参考项目一致
+- GPT-6.2 的 reasoning 档位为 `low`、`medium`、`high`、`xhigh`，超出范围的档位会报错。其他模型沿用插件已有映射，`minimal` / `none` 归为 `low`，`max` / `ultra` 等归为 `xhigh`
 - BPS 上游不接受的客户端字段按参考项目白名单处理；不承诺 temperature、service_tier 等字段生效
-- 不支持 background、WebSocket 预热、BPS 自动重连或断点续传；每次生成建立独立连接
+- 不支持 background、WebSocket 预热、自动重连或断点续传；每次生成独立发起 HTTP 请求或建立 WebSocket
 - 单个上游事件不超过约 16 MiB，编码后的事件还受宿主 RPC 分块和信用窗口限制；默认 SDK 单块预算 1 MiB
 - 用量只提交上游已知数值，未知保持未知；费用由宿主价格配置计算，不代表 BPS 官方账单
 
@@ -175,7 +184,7 @@ python scripts/package.py --target x86_64-unknown-linux-gnu --zig --install-cli
 | `src/auth.rs` | 设备授权、PKCE、导入、有效期和状态 CAS |
 | `src/management/` | 页面接口、可恢复自动建号和本实例配置发布 |
 | `frontend/` | Vue 管理页、公开宿主桥、主题组件与模拟预览 |
-| `src/adapter.rs` | BPS WebSocket、认证头、控制信息和连接生命周期 |
+| `src/adapter.rs` / `src/sse.rs` | 两种 BPS 传输、认证头、SSE 增量解码与连接生命周期 |
 | `src/protocol/` | BPS 请求、工具信封、历史、结构化输出和终态转换 |
 | `src/events.rs` | Responses wire、标准事实、用量和失败 |
 | `tests/` | 纯协议与真实插件子进程的模拟宿主测试 |

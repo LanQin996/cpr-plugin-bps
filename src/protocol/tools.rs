@@ -97,12 +97,20 @@ pub struct Tool {
 pub struct Tools {
     pub catalog: BTreeMap<String, Tool>,
     pub unsupported: BTreeSet<String>,
+    web_search: Option<bool>,
 }
 
 impl Tools {
+    pub fn live_web_search(&self) -> bool {
+        self.web_search == Some(true)
+    }
+
     pub fn merge(&mut self, raw: &Value) -> Result<(), PluginFault> {
         let mut batch = Self::default();
         batch.collect(raw, "", 0)?;
+        if let Some(live) = batch.web_search {
+            self.set_web_search(live)?;
+        }
         for (name, tool) in batch.catalog {
             if self
                 .catalog
@@ -114,6 +122,14 @@ impl Tools {
             self.catalog.insert(name, tool);
         }
         self.unsupported.extend(batch.unsupported);
+        Ok(())
+    }
+
+    fn set_web_search(&mut self, live: bool) -> Result<(), PluginFault> {
+        if self.web_search.is_some_and(|current| current != live) {
+            return Err(error("Conflicting BPS web_search declarations."));
+        }
+        self.web_search = Some(live);
         Ok(())
     }
 
@@ -142,13 +158,13 @@ impl Tools {
                 self.collect(&item["tools"], &nested, depth + 1)?;
                 continue;
             }
+            if kind.trim().to_ascii_lowercase().starts_with("web_search") {
+                self.set_web_search(web_search_mode(item)?)?;
+                continue;
+            }
             if matches!(
                 kind,
-                "web_search"
-                    | "web_search_preview"
-                    | "web_search_preview_2025_03_11"
-                    | "web_search_2025_08_26"
-                    | "tool_search"
+                "tool_search"
                     | "image_generation"
                     | "file_search"
                     | "code_interpreter"
@@ -443,6 +459,32 @@ impl Tools {
         }
         Ok((result, native.clone()))
     }
+}
+
+// BPS uses its own server-side tool, so callers' custom constraints cannot be forwarded.
+fn web_search_mode(tool: &Value) -> Result<bool, PluginFault> {
+    let fields = tool
+        .as_object()
+        .ok_or_else(|| error("Invalid BPS web_search declaration."))?;
+    if tool["type"] != "web_search"
+        || fields.iter().any(|(key, value)| {
+            !value.is_null()
+                && match key.as_str() {
+                    "type" => false,
+                    "external_web_access" => !value.is_boolean(),
+                    "search_context_size" => value != "" && value != "medium",
+                    "search_content_types" => !value
+                        .as_array()
+                        .is_some_and(|kinds| kinds.len() == 1 && kinds[0] == "text"),
+                    _ => true,
+                }
+        })
+    {
+        return Err(error(
+            "BPS supports default live text web_search only. Custom search constraints cannot be preserved.",
+        ));
+    }
+    Ok(tool["external_web_access"].as_bool().unwrap_or(true))
 }
 
 fn text_alias(value: &Value, keys: &[&str]) -> Result<String, PluginFault> {

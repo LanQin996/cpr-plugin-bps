@@ -14,17 +14,39 @@ use gateway_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub(crate) const RESPONSES_PATH: &str = "basispoints/api/responses";
+
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub accounts: Vec<Account>,
+    #[serde(default)]
+    pub(crate) transport: Transport,
     #[serde(
         default,
         rename = "hostSelection",
         skip_serializing_if = "Option::is_none"
     )]
     pub host_selection: Option<HostSelection>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Transport {
+    #[default]
+    #[serde(rename = "websocket")]
+    WebSocket,
+    HttpSse,
+}
+
+impl Transport {
+    fn upstream(self) -> UpstreamTransport {
+        match self {
+            Self::WebSocket => UpstreamTransport::WebSocket,
+            Self::HttpSse => UpstreamTransport::HttpSse,
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -157,7 +179,7 @@ impl Config {
                         provider: BuiltinProvider::OpenAi,
                         base_url: "https://bps.openai.com/".into(),
                         paths: vec![UpstreamPath {
-                            path: "basispoints/api/responses".into(),
+                            path: RESPONSES_PATH.into(),
                             purpose: UpstreamPathPurpose::Inference,
                         }],
                         authentication_kinds: vec![
@@ -168,7 +190,7 @@ impl Config {
                             }
                             .into(),
                         ],
-                        transport: UpstreamTransport::WebSocket,
+                        transport: self.transport.upstream(),
                         protocol: "openai".into(),
                         models: models.clone(),
                         account_ids: ids.clone(),
@@ -198,14 +220,13 @@ impl Config {
                         max_output_tokens: None,
                         presentation: ModelPresentation {
                             display_name: Some(id.clone()),
-                            description: Some("Native BPS WebSocket".into()),
+                            description: Some("Native BPS".into()),
                             default_reasoning_effort: Some("medium".into()),
-                            supported_reasoning_efforts: vec![
-                                "low".into(),
-                                "medium".into(),
-                                "high".into(),
-                                "xhigh".into(),
-                            ],
+                            supported_reasoning_efforts: ["low", "medium", "high", "xhigh"]
+                                .into_iter()
+                                .chain(crate::protocol::supports_max_effort(id).then_some("max"))
+                                .map(str::to_owned)
+                                .collect(),
                             agent_tools: true,
                             image_input: true,
                             ..ModelPresentation::default()

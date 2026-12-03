@@ -6,6 +6,7 @@ mod config;
 pub mod events;
 mod management;
 pub mod protocol;
+mod sse;
 
 pub use config::Config;
 use gateway_plugin_sdk::{

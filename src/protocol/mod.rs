@@ -33,6 +33,10 @@ fn is_tool(value: &Value) -> bool {
     matches!(text(&value["type"]), "function_call" | "custom_tool_call")
 }
 
+pub(crate) fn supports_max_effort(model: &str) -> bool {
+    matches!(model, "gpt-6.2-astra" | "gpt-6.2-sol")
+}
+
 pub fn normalize_effort(effort: &str) -> Result<&'static str, PluginFault> {
     match effort.trim().to_ascii_lowercase().as_str() {
         "" | "medium" => Ok("medium"),

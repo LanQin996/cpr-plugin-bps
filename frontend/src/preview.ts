@@ -1,5 +1,5 @@
 import { applyTheme, createTheme } from '@codex-proxy/ui/theme'
-import type { Account, Bridge, HostAccount, HostSelection, Onboarding, Snapshot } from './api'
+import type { Account, Bridge, HostAccount, HostSelection, Onboarding, Snapshot, Transport } from './api'
 
 export function installPreview(): boolean {
   if (window.codexProxyPlugin || !import.meta.env.DEV) return false
@@ -19,9 +19,10 @@ export function installPreview(): boolean {
   ]
   const hostGroups = [{ id: 'group-a', name: '分组 A', enabled: true }, { id: 'group-b', name: '分组 B', enabled: true }]
   let hostSelection: HostSelection = { groupIds: [], accountIds: [] }
+  let transport: Transport = 'websocket'
   const prompt = () => ({ authorizationUrl: 'https://auth.openai.com/api/accounts/deviceauth/authorize?client_id=preview', userCode: 'DEMO-2486', interval: 1, expiresAt: Date.now() / 1000 + 900 })
   const answer = (data: unknown, status = 200) => ({ status, contentType: 'application/json', body: new TextEncoder().encode(JSON.stringify(data)).buffer })
-  const snapshot = (): Snapshot => ({ accounts, hostAccounts: nativeAccounts, hostGroups, hostSelection, defaultModel: 'gpt-6-astra', onboarding })
+  const snapshot = (): Snapshot => ({ accounts, hostAccounts: nativeAccounts, hostGroups, hostSelection, defaultModel: 'gpt-6-astra', transport, onboarding })
   const published = (status: string, changed = true) => {
     stale = params.has('revision') && changed
     return answer({ status, reloadRequired: stale, snapshot: snapshot() })
@@ -37,6 +38,12 @@ export function installPreview(): boolean {
       const selected = () => accounts.find(account => account.id === body.accountId)
       switch (input.path) {
         case 'api/snapshot': return answer(snapshot())
+        case 'api/transport': {
+          if (body.transport !== 'websocket' && body.transport !== 'http_sse') return answer({ error: { message: '无效的上游传输' } }, 400)
+          const changed = transport !== body.transport
+          transport = body.transport
+          return published('saved', changed)
+        }
         case 'api/accounts/selection': {
           const changed = JSON.stringify(hostSelection) !== JSON.stringify(body)
           hostSelection = body

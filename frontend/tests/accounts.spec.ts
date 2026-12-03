@@ -1,14 +1,36 @@
 import { expect, test } from '@playwright/test'
 
+test('upstream transport switches between HTTP/SSE and WebSocket', async ({ page }) => {
+  await page.goto('/?populated=1')
+  const save = page.getByRole('button', { name: '保存传输' })
+  const websocket = page.getByRole('radio', { name: 'WebSocket', exact: true })
+  const http = page.getByRole('radio', { name: 'HTTP / SSE', exact: true })
+  await expect(websocket).toBeChecked()
+  await expect(save).toBeDisabled()
+  await http.locator('..').click()
+  await save.click()
+  await expect(page.getByText(/当前使用 HTTP \/ SSE/)).toBeVisible()
+  await websocket.locator('..').click()
+  await save.click()
+  await expect(page.getByText(/当前使用 WebSocket/)).toBeVisible()
+  await expect(page.getByRole('heading', { name: '个人账号' })).toBeVisible()
+})
+
 test('published models use the save response without requesting the stale target', async ({ page }) => {
   const staleRequests: string[] = []
   page.on('console', message => { if (message.text().includes('Stale management target')) staleRequests.push(message.text()) })
   await page.goto('/?populated=1&revision=1')
   await page.getByRole('button', { name: '模型设置', exact: true }).click()
-  await page.getByRole('textbox', { name: '模型 ID，每行一个', exact: true }).fill('gpt-6.1-sol')
+  const models = page.getByRole('textbox', { name: '模型 ID，每行一个', exact: true })
+  await models.fill('gpt-6.1-sol')
+  await page.getByRole('button', { name: '添加 gpt-6.2-astra', exact: true }).click()
+  await page.getByRole('button', { name: '添加 gpt-6.2-sol', exact: true }).click()
+  await expect(models).toHaveValue('gpt-6.1-sol\ngpt-6.2-astra\ngpt-6.2-sol')
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText('模型已保存', { exact: true })).toBeVisible()
   await expect(page.getByText('gpt-6.1-sol', { exact: true })).toBeVisible()
+  await expect(page.getByText('gpt-6.2-astra', { exact: true })).toBeVisible()
+  await expect(page.getByText('gpt-6.2-sol', { exact: true })).toBeVisible()
   await expect(page.getByText('设置已保存并生效。继续管理前，请点击宿主页面右上角的刷新按钮。', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: '刷新账号状态', exact: true })).toBeDisabled()
   await expect(page.getByRole('button', { name: '模型设置', exact: true })).toBeDisabled()

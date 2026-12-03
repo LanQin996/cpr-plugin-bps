@@ -1,9 +1,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { operationId, request } from './api'
-import type { Account, AuthReply, HostAccount, MutationReply, Onboarding, Prompt, Snapshot } from './api'
+import type { Account, AuthReply, HostAccount, MutationReply, Onboarding, Prompt, Snapshot, Transport } from './api'
 
 export function useAccounts() {
-  const snapshot = ref<Snapshot>({ accounts: [], hostAccounts: [], hostGroups: [], hostSelection: { groupIds: [], accountIds: [] }, defaultModel: 'gpt-6-astra', onboarding: null })
+  const snapshot = ref<Snapshot>({ accounts: [], hostAccounts: [], hostGroups: [], hostSelection: { groupIds: [], accountIds: [] }, defaultModel: 'gpt-6-astra', transport: 'websocket', onboarding: null })
+  const transportDraft = ref<Transport>('websocket')
   const hostDialog = ref(false)
   const selectedGroups = ref<string[]>([]), selectedAccounts = ref<string[]>([])
   const byGroup = (account: HostAccount) => account.groupIds.some(id => selectedGroups.value.includes(id))
@@ -21,14 +22,23 @@ export function useAccounts() {
   const adding = computed(() => !selected.value)
   const expired = computed(() => !!prompt.value && clock.value >= prompt.value.expiresAt * 1000)
   const models = () => Array.from(new Set(modelsText.value.split(/[\s,，]+/).map(value => value.trim()).filter(Boolean)))
+  const modelSuggestions = ['gpt-6.2-astra', 'gpt-6.2-sol']
+  const availableModelSuggestions = computed(() => {
+    const current = models()
+    return current.length >= 16 ? [] : modelSuggestions.filter(model => !current.includes(model))
+  })
+  function addModel(model: string) {
+    if (!availableModelSuggestions.value.includes(model)) return
+    modelsText.value = [...models(), model].join('\n')
+  }
   function stop() { if (timer) clearTimeout(timer); timer = undefined }
   async function refresh() {
     if (reloadRequired.value || busy.value) return
     loading.value = true
     try {
       const value = await request<Snapshot>('GET', 'api/snapshot')
-      if (!Array.isArray(value.accounts) || !Array.isArray(value.hostAccounts) || !Array.isArray(value.hostGroups) || !value.hostSelection || typeof value.defaultModel !== 'string') throw new Error('账号状态格式无效')
-      if (alive) { snapshot.value = value; error.value = '' }
+      if (!Array.isArray(value.accounts) || !Array.isArray(value.hostAccounts) || !Array.isArray(value.hostGroups) || !value.hostSelection || typeof value.defaultModel !== 'string' || !['websocket', 'http_sse'].includes(value.transport)) throw new Error('BPS 状态格式无效')
+      if (alive) { snapshot.value = value; transportDraft.value = value.transport; error.value = '' }
     } catch (failure) { if (alive) error.value = message(failure) }
     finally { if (alive) loading.value = false }
   }
@@ -133,6 +143,15 @@ export function useAccounts() {
     } catch (failure) { if (alive) error.value = message(failure) }
     finally { if (alive) busy.value = false }
   }
+  async function saveTransport() {
+    if (busy.value || loading.value || reloadRequired.value || transportDraft.value === snapshot.value.transport) return
+    busy.value = true; error.value = ''; notice.value = ''
+    try {
+      const result = await request<MutationReply>('POST', 'api/transport', { transport: transportDraft.value })
+      if (alive) { await saved(result); notice.value = '上游传输已保存' }
+    } catch (failure) { if (alive) error.value = message(failure) }
+    finally { if (alive) busy.value = false }
+  }
   function editModels(account: Account) { selected.value = account; modelsText.value = account.models.join('\n'); dialogError.value = ''; modelsDialog.value = true }
   async function saveModels() {
     busy.value = true; dialogError.value = ''
@@ -145,6 +164,6 @@ export function useAccounts() {
   watch(mode, () => { fileContent.value = ''; fileName.value = ''; dialogError.value = '' })
   onMounted(refresh)
   onBeforeUnmount(() => { alive = false; epoch++; stop(); fileContent.value = '' })
-  return { snapshot, loading, busy, reloadRequired, error, notice, dialog, modelsDialog, hostDialog, selectedGroups, selectedAccounts, effectiveAccounts, byGroup, toggleGroup, toggleAccount, clearSelection, saveSelection, selected, adding, mode, label, modelsText, prompt, setup, stage, expired, fileName, fileContent, dialogError, refresh, open, resume, poll, login, readFile, importFile, openAuthorization, copyCode, logout, editModels, saveModels }
+  return { snapshot, transportDraft, saveTransport, loading, busy, reloadRequired, error, notice, dialog, modelsDialog, hostDialog, selectedGroups, selectedAccounts, effectiveAccounts, byGroup, toggleGroup, toggleAccount, clearSelection, saveSelection, selected, adding, mode, label, modelsText, availableModelSuggestions, addModel, prompt, setup, stage, expired, fileName, fileContent, dialogError, refresh, open, resume, poll, login, readFile, importFile, openAuthorization, copyCode, logout, editModels, saveModels }
 }
 function message(value: unknown) { return value instanceof Error ? value.message : '无法完成当前账号操作' }
