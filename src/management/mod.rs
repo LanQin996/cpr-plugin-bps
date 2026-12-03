@@ -1,6 +1,7 @@
 //! 管理页面的状态、登录与自动接入路由，不向页面返回任何 Token
 
 mod onboarding;
+mod probe;
 mod publication;
 mod selection;
 
@@ -29,6 +30,7 @@ pub fn registration() -> ManagementRegistration {
             ("POST", "api/onboarding/poll"),
             ("POST", "api/onboarding/import"),
             ("POST", "api/models"),
+            ("POST", "api/accounts/test"),
             ("POST", "api/transport"),
             ("POST", "api/accounts/use-host"),
             ("POST", "api/accounts/selection"),
@@ -164,6 +166,7 @@ async fn post(config: &Config, call: &TypedCall<ManagementRequest>) -> Result<Va
         return Err(invalid("管理请求必须是 JSON 对象"));
     }
     match call.request.path.as_str() {
+        "api/accounts/test" => probe::run(config, call, &body).await,
         "api/transport" => {
             publication::require_admin(call)?;
             let mut next = config.clone();

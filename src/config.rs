@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(crate) const RESPONSES_PATH: &str = "basispoints/api/responses";
+pub(crate) const BPS_BASE: &str = "https://bps.openai.com/";
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -177,7 +178,7 @@ impl Config {
                     |(index, (source, models, ids))| UpstreamAdapterDeclaration {
                         id: format!("bps-{index}"),
                         provider: BuiltinProvider::OpenAi,
-                        base_url: "https://bps.openai.com/".into(),
+                        base_url: BPS_BASE.into(),
                         paths: vec![UpstreamPath {
                             path: RESPONSES_PATH.into(),
                             purpose: UpstreamPathPurpose::Inference,

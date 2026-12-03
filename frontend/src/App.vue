@@ -1,76 +1,182 @@
 <script setup lang="ts">
-import { ZButton, ZCheckbox, ZConfigProvider, ZDialog, ZFormItem, ZInput, ZRadio, ZTag, ZTextarea } from '@codex-proxy/ui'
+import { ZButton, ZCheckbox, ZConfigProvider, ZDialog, ZFormItem, ZInput, ZRadio, ZTextarea } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
-import { ArrowUpRight, CircleCheck, KeyRound, Plus, RefreshCw, Unplug } from '@lucide/vue'
+import { ArrowUpRight, CircleCheck, Plus, RefreshCw } from '@lucide/vue'
 import { useAccounts } from './useAccounts'
+import { computed, ref, watch } from 'vue'
+import ProbeDialog from './ProbeDialog.vue'
+import type { Account } from './api'
 import { accountLabel } from './api'
 import type { Transport } from './api'
 
 defineProps<{ preview: boolean }>()
-const { snapshot, transportDraft, saveTransport, loading, busy, reloadRequired, error, notice, dialog, modelsDialog, hostDialog, selectedGroups, selectedAccounts, effectiveAccounts, byGroup, toggleGroup, toggleAccount, clearSelection, saveSelection, selected, adding, mode, label, modelsText, availableModelSuggestions, addModel, prompt, stage, expired, fileName, fileContent, dialogError, refresh, open, resume, poll, login, readFile, importFile, openAuthorization, copyCode, logout, editModels, saveModels } = useAccounts()
+const accounts = useAccounts()
+const {
+  snapshot, transportDraft, saveTransport, loading, busy, reloadRequired, reopening, error, notice,
+  dialog, modelsDialog, hostDialog, selectedGroups, selectedAccounts, effectiveAccounts, byGroup,
+  toggleGroup, toggleAccount, clearSelection, saveSelection, selected, adding, mode, label, modelsText,
+  draftModels, toggleModel, prompt, stage, expired, fileName, fileContent, dialogError, refresh, open,
+  resume, poll, login, readFile, importFile, openAuthorization, copyCode, logout, editModels, saveModels,
+} = accounts
 const transportLabels: Record<Transport, string> = { websocket: 'WebSocket', http_sse: 'HTTP / SSE' }
 const transports: Transport[] = ['websocket', 'http_sse']
-function expiry(value?: number | null) { return value ? `${new Date(value * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC` : '未提供有效期' }
+const probeAccount = ref<Account | null>(null)
+const logoutAccount = ref<Account | null>(null)
+const hostSearch = ref('')
+const groupNames = computed(() => new Map(snapshot.value.hostGroups.map(group => [group.id, group.name])))
+const hostMatches = computed(() => {
+  const query = hostSearch.value.trim().toLocaleLowerCase()
+  return snapshot.value.hostAccounts.filter(account => !query || [
+    accountLabel(account), account.email, account.id, ...account.groupIds.map(id => groupNames.value.get(id)),
+  ].some(value => value?.toLocaleLowerCase().includes(query)))
+})
+const effectiveIds = computed(() => new Set(effectiveAccounts.value.map(account => account.id)))
+const connectedHostIds = computed(() => new Set(snapshot.value.accounts.filter(account => account.credentialSource === 'host').map(account => account.id)))
+const additions = computed(() => effectiveAccounts.value.filter(account => !connectedHostIds.value.has(account.id)))
+const removals = computed(() => snapshot.value.accounts.filter(account => connectedHostIds.value.has(account.id) && !effectiveIds.value.has(account.id)))
+const suggestedModels = computed(() => [...new Set([snapshot.value.defaultModel, 'gpt-6.2-astra', 'gpt-6.2-sol'])])
+const customModels = computed(() => draftModels.value.filter(model => !suggestedModels.value.includes(model)))
+const transportChanged = computed(() => transportDraft.value !== snapshot.value.transport)
+watch(hostDialog, open => { if (open) hostSearch.value = '' })
+function statusLabel(account: Account) {
+  if (account.credentialSource === 'host') return account.auth.valid ? '宿主登录可用' : '宿主账号不可用'
+  return account.auth.valid ? '已授权' : account.auth.configured ? '需要重新授权' : '未登录'
+}
+function authorizationDetail(account: Account) {
+  const expiry = account.auth.expiresAt
+  if (account.credentialSource === 'host' || !account.auth.valid || !expiry) return account.auth.message
+  return `有效期至 ${new Date(expiry * 1000).toLocaleString('zh-CN')}`
+}
+async function confirmLogout() {
+  if (logoutAccount.value) await logout(logoutAccount.value)
+  logoutAccount.value = null
+}
 </script>
 
 <template>
   <ZConfigProvider :locale="zhHans">
-    <main class="flex min-w-0 flex-col gap-4 font-sans text-z-text" :class="{ 'p-5': preview }" :aria-busy="loading">
+    <main class="bps-settings" :class="{ 'bps-preview': preview }" :aria-busy="loading">
       <div v-if="preview" class="rounded-z bg-z-warning-container px-3 py-2 text-z-sm text-z-warning-on-container" role="note">模拟预览，不会登录真实账号或修改宿主</div>
-      <div v-if="reloadRequired" role="status" class="rounded-z bg-z-success-container px-4 py-3 text-z-sm text-z-success-on-container">设置已保存并生效。继续管理前，请点击宿主页面右上角的刷新按钮。</div>
-      <fieldset :disabled="reloadRequired" class="m-0 flex min-w-0 flex-col gap-4 border-0 p-0" aria-label="账号管理操作">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-2"><span class="font-emphasis">已接入账号</span><ZTag>{{ snapshot.accounts.length }} / 256</ZTag></div>
-        <div class="flex items-center gap-2">
-          <ZButton variant="text" :loading="loading" :disabled="busy" aria-label="刷新账号状态" @click="refresh"><template #icon><RefreshCw class="size-4" /></template>刷新</ZButton>
-          <ZButton type="primary" :disabled="busy || loading" @click="hostDialog = true"><template #icon><Plus class="size-4" /></template>选择分组和账号</ZButton>
-          <ZButton v-if="snapshot.accounts.length" variant="text" :disabled="busy || loading || snapshot.accounts.length >= 256" @click="open()">独立 BPS 授权</ZButton>
-        </div>
+      <div v-if="reloadRequired" role="status" class="rounded-z bg-z-success-container px-4 py-3 text-z-sm text-z-success-on-container">
+        {{ reopening ? '设置已保存，正在重新打开管理页。' : '设置已保存。自动刷新未完成，请使用宿主页面右上角的刷新按钮。' }}
       </div>
-      <div v-if="error" role="alert" class="rounded-z bg-z-error-container px-4 py-3 text-z-sm text-z-error-on-container">{{ error }}</div>
+      <div v-if="error && !hostDialog" role="alert" class="rounded-z bg-z-error-container px-4 py-3 text-z-sm text-z-error-on-container">{{ error }}</div>
       <div v-if="notice" role="status" class="flex items-center gap-2 text-z-sm text-z-success-text"><CircleCheck class="size-4 shrink-0" />{{ notice }}</div>
-      <section class="flex flex-wrap items-end justify-between gap-3 rounded-z-card bg-z-bg-container px-5 py-4 shadow-z-card">
-        <div>
-          <h2 id="transport-heading" class="m-0 text-z-base font-emphasis">BPS 上游传输</h2>
-          <p class="mb-3 mt-1 text-z-sm text-z-text-secondary">当前使用 {{ transportLabels[snapshot.transport] }}，适用于此实例的全部 BPS 账号</p>
-          <div role="radiogroup" aria-labelledby="transport-heading" class="flex flex-wrap gap-x-5 gap-y-2">
-            <ZRadio v-for="transport in transports" :key="transport" :model-value="transportDraft" :value="transport" name="bps-transport" :label="transportLabels[transport]" :disabled="busy || loading || reloadRequired" @update:model-value="transportDraft = transport" />
+      <fieldset :disabled="reloadRequired" class="bps-workspace" aria-label="账号管理操作">
+        <section class="bps-panel" aria-labelledby="bps-accounts-heading">
+          <header class="bps-panel-header">
+            <div>
+              <h2 id="bps-accounts-heading">已接入账号 <span v-if="!loading" class="bps-count">{{ snapshot.accounts.length }}</span></h2>
+              <p>只有下方列出的模型会通过 BPS 请求</p>
+            </div>
+            <div class="bps-actions">
+              <ZButton variant="text" :loading="loading" :disabled="busy" aria-label="刷新账号状态" @click="refresh"><template #icon><RefreshCw class="size-4" /></template></ZButton>
+              <ZButton type="primary" :disabled="busy || loading" @click="hostDialog = true"><template #icon><Plus class="size-4" /></template>选择分组和账号</ZButton>
+            </div>
+          </header>
+          <div v-if="snapshot.onboarding" class="bps-onboarding">
+            <div><strong>{{ snapshot.onboarding.label || '独立 BPS 账号' }}</strong><p>授权接入尚未完成</p></div>
+            <ZButton :disabled="busy" @click="resume">继续接入</ZButton>
           </div>
-        </div>
-        <ZButton size="small" :disabled="busy || loading || reloadRequired || transportDraft === snapshot.transport" @click="saveTransport">保存传输</ZButton>
-      </section>
-      <section v-if="snapshot.onboarding" class="flex flex-wrap items-center justify-between gap-3 rounded-z-card bg-z-warning-container px-4 py-3 text-z-warning-on-container">
-        <div><div class="font-emphasis">{{ snapshot.onboarding.label }} · 接入尚未完成</div><div class="mt-1 text-z-sm">可以继续浏览器授权或恢复账号接入，不需要重新填写配置</div></div>
-        <ZButton :disabled="busy" @click="resume">继续接入</ZButton>
-      </section>
-      <section v-if="!loading && !snapshot.accounts.length" class="flex flex-col items-start gap-4 rounded-z-card bg-z-bg-container p-6 shadow-z-card sm:flex-row sm:items-center sm:gap-5">
-        <div class="flex size-12 shrink-0 items-center justify-center rounded-z bg-z-primary-container text-z-primary-on-container"><KeyRound class="size-6" /></div>
-        <div class="flex-1"><h2 class="m-0 text-z-lg font-emphasis">直接使用宿主已有账号</h2><p class="mb-0 mt-2 text-z-sm text-z-text-secondary">选择已经登录的 OpenAI OAuth 账号即可接入，沿用宿主凭据刷新和代理，无需重新登录</p><ZButton class="mt-3" variant="link" :disabled="busy" @click="snapshot.onboarding ? resume() : open()">{{ snapshot.onboarding ? '继续独立授权' : '也可以使用独立 BPS 授权或导入文件' }}</ZButton></div>
-      </section>
-      <section v-for="account in snapshot.accounts" :key="account.id" class="rounded-z-card bg-z-bg-container p-5 shadow-z-card">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex min-w-0 flex-wrap items-center gap-3"><h2 class="m-0 wrap-anywhere text-z-base font-emphasis">{{ account.label }}</h2><ZTag :type="account.auth.valid ? 'success' : account.auth.configured ? 'warning' : 'default'">{{ account.credentialSource === 'host' ? account.auth.valid ? '复用宿主登录' : '宿主账号不可用' : account.auth.valid ? '已授权' : account.auth.configured ? '需要重新授权' : '未登录' }}</ZTag></div>
-          <div class="flex flex-wrap items-center gap-1">
-            <ZButton v-if="account.credentialSource !== 'host'" size="small" :type="account.auth.valid ? 'default' : 'primary'" :disabled="busy" @click="open(account)">{{ account.auth.valid ? '重新授权' : '登录' }}</ZButton>
-            <ZButton v-if="account.credentialSource !== 'host'" size="small" variant="text" :disabled="busy" @click="open(account, 'import')">导入 OAuth</ZButton>
-            <ZButton size="small" variant="text" :disabled="busy" @click="editModels(account)">模型设置</ZButton>
-            <ZButton v-if="account.credentialSource === 'host'" size="small" variant="text" :disabled="busy" @click="hostDialog = true">调整接入范围</ZButton>
-            <ZButton v-else-if="account.auth.configured" size="small" variant="text" :disabled="busy" @click="logout(account)"><template #icon><Unplug class="size-4" /></template>退出登录</ZButton>
+          <div v-if="snapshot.accounts.length" class="bps-account-table">
+            <div class="bps-account-grid bps-account-labels" aria-hidden="true"><span>账号 / 登录状态</span><span>已配置模型</span><span>操作</span></div>
+            <ul class="bps-account-list">
+              <li v-for="account in snapshot.accounts" :key="account.id" class="bps-account-grid bps-account-row">
+                <div class="min-w-0">
+                  <h3>{{ accountLabel(account) }}</h3>
+                  <span class="bps-status" :data-tone="account.auth.valid ? 'ready' : 'attention'" :title="authorizationDetail(account)">{{ statusLabel(account) }}</span>
+                </div>
+                <ul class="bps-model-list" aria-label="已配置模型"><li v-for="model in account.models" :key="model">{{ model }}</li></ul>
+                <div class="bps-row-actions">
+                  <ZButton size="small" variant="text" :disabled="busy || loading" @click="editModels(account)">模型设置</ZButton>
+                  <ZButton size="small" variant="text" :disabled="busy || loading || reloadRequired || !account.auth.valid" @click="probeAccount = account">测试</ZButton>
+                  <details v-if="account.credentialSource !== 'host'" class="bps-account-options">
+                    <summary>授权选项</summary>
+                    <p class="bps-muted my-1 wrap-anywhere">{{ authorizationDetail(account) }}</p>
+                    <div class="bps-actions">
+                      <ZButton size="small" variant="text" :disabled="busy" @click="open(account)">{{ account.auth.valid ? '重新授权' : '登录' }}</ZButton>
+                      <ZButton size="small" variant="text" :disabled="busy" @click="open(account, 'import')">导入 OAuth</ZButton>
+                      <ZButton v-if="account.auth.configured" size="small" variant="text" :disabled="busy" @click="logoutAccount = account">退出登录</ZButton>
+                    </div>
+                  </details>
+                </div>
+              </li>
+            </ul>
           </div>
-        </div>
-        <div class="mt-3 flex flex-wrap items-center gap-2"><ZTag v-for="model in account.models" :key="model" size="small">{{ model }}</ZTag></div>
-        <p class="mb-0 mt-3 text-z-sm text-z-text-secondary">{{ account.credentialSource === 'host' ? account.auth.message : account.auth.valid ? `有效期：${expiry(account.auth.expiresAt)}` : account.auth.message }}</p>
-      </section>
-      <p class="m-0 text-z-sm text-z-text-tertiary">接入后所选账号的指定模型改走 BPS，取消接入恢复原通道，BPS 访问权限以实际返回为准</p>
+          <div v-else-if="!loading && !error" class="bps-empty">
+            <h3>还没有接入 BPS 账号</h3>
+            <p>从宿主已登录的 OpenAI 账号中选择，或添加独立 BPS 授权</p>
+          </div>
+          <footer class="bps-panel-footer">
+            <ZButton size="small" variant="text" :disabled="busy || loading || !!snapshot.onboarding || snapshot.accounts.length >= 256" @click="open()">独立 BPS 授权</ZButton>
+          </footer>
+        </section>
 
-      <ZDialog v-model="hostDialog" title="选择分组和账号" description="分组与单账号可以同时多选，按并集启用，重复账号只计算一次" :width="720" :close-on-click-modal="!busy">
-        <div class="flex flex-col gap-3">
+        <section class="bps-panel bps-transport" aria-labelledby="transport-heading">
+          <header class="bps-panel-header">
+            <div><h2 id="transport-heading">BPS 上游传输</h2><p>适用于此实例的全部账号</p></div>
+          </header>
+          <div class="bps-transport-body">
+            <p class="bps-current"><span class="bps-route-dot"></span>当前使用 <strong>{{ transportLabels[snapshot.transport] }}</strong></p>
+            <div role="radiogroup" aria-labelledby="transport-heading" class="bps-transport-options">
+              <div v-for="transport in transports" :key="transport" class="bps-transport-option" :data-selected="transportDraft === transport">
+                <ZRadio :model-value="transportDraft" :value="transport" name="bps-transport" :label="transportLabels[transport]" :disabled="busy || loading || reloadRequired" @update:model-value="transportDraft = transport" />
+              </div>
+            </div>
+            <div class="bps-transport-footer">
+              <ZButton v-if="transportChanged" size="small" variant="text" :disabled="busy || reloadRequired" @click="transportDraft = snapshot.transport">取消更改</ZButton>
+              <ZButton size="small" :type="transportChanged ? 'primary' : 'default'" :disabled="busy || loading || reloadRequired || !transportChanged" @click="saveTransport">保存传输</ZButton>
+            </div>
+          </div>
+        </section>
+      </fieldset>
+      <ProbeDialog v-if="probeAccount" :account="probeAccount" @close="probeAccount = null" />
+      <ZDialog :model-value="!!logoutAccount" title="退出独立 BPS 登录" :width="440" @update:model-value="open => { if (!open) logoutAccount = null }">
+        <p v-if="logoutAccount" class="m-0 wrap-anywhere">退出 {{ accountLabel(logoutAccount) }} 的独立 BPS 登录。重新授权后可继续使用已配置的模型。</p>
+        <template #footer><ZButton :disabled="busy" @click="logoutAccount = null">取消</ZButton><ZButton type="primary" :loading="busy" @click="confirmLogout">确认退出</ZButton></template>
+      </ZDialog>
+
+      <ZDialog v-model="hostDialog" title="选择分组和账号" description="可按分组批量接入，也可单独勾选账号。同一账号只接入一次。" :width="800" :close-on-click-modal="!busy">
+        <div class="flex flex-col gap-4">
           <div v-if="error" role="alert" class="rounded-z bg-z-error-container px-3 py-2 text-z-sm text-z-error-on-container">{{ error }}</div>
-          <p class="m-0 text-z-sm text-z-text-secondary">启用后默认模型 {{ snapshot.defaultModel }} 将通过 BPS 执行，可随时在模型设置中调整</p>
-          <section><h3 class="mb-2 mt-1 text-z-sm font-emphasis">分组多选</h3><div class="grid gap-2 sm:grid-cols-2"><div v-for="group in snapshot.hostGroups" :key="group.id" class="rounded-z bg-z-fill-quaternary px-3 py-2"><ZCheckbox :model-value="selectedGroups.includes(group.id)" :label="`${group.name}${group.enabled ? '' : '（已停用）'}`" :disabled="busy || (!group.enabled && !selectedGroups.includes(group.id))" @update:model-value="toggleGroup(group.id, $event)" /></div></div><p v-if="!snapshot.hostGroups.length" class="text-z-sm text-z-text-secondary">宿主暂无分组，仍可选择下方单账号</p></section>
-          <section><h3 class="mb-1 mt-1 text-z-sm font-emphasis">单账号多选</h3><p class="mb-3 mt-0 text-z-sm text-z-text-secondary">包含无分组账号，可独立勾选，也可与分组同时选择</p><div class="flex max-h-60 flex-col gap-2 overflow-y-auto"><div v-for="account in snapshot.hostAccounts" :key="account.id" class="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-z bg-z-fill-quaternary px-3 py-2"><ZCheckbox class="min-w-0 flex-1 py-1" :model-value="selectedAccounts.includes(account.id)" :label="accountLabel(account)" :disabled="busy || (!account.enabled && !selectedAccounts.includes(account.id))" @update:model-value="toggleAccount(account.id, $event)" /><div class="flex gap-2"><ZTag v-if="!account.groupIds.length" size="small">无分组</ZTag><ZTag v-if="byGroup(account) && account.enabled" type="info" size="small">分组已覆盖</ZTag><span v-if="!account.enabled" class="text-z-sm text-z-warning-text">宿主已停用</span></div></div></div><p v-if="!snapshot.hostAccounts.length" class="text-z-sm text-z-text-secondary">没有 OpenAI OAuth 账号，可先在宿主添加账号</p></section>
-          <section class="rounded-z bg-z-primary-container px-3 py-3 text-z-primary-on-container"><div class="flex flex-wrap items-center justify-between gap-2"><strong class="text-z-sm">最终生效 {{ effectiveAccounts.length }} 个账号</strong><ZButton size="small" variant="text" :disabled="busy" @click="clearSelection">清空选择</ZButton></div><div class="mt-2 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto"><ZTag v-for="account in effectiveAccounts" :key="account.id" size="small">{{ accountLabel(account) }}</ZTag><span v-if="!effectiveAccounts.length" class="text-z-sm">保存后取消所有宿主账号的 BPS 接入，独立 BPS 账号保持不变</span></div></section>
-          <p class="m-0 text-z-sm text-z-text-tertiary">按保存时的分组成员生效，分组成员变化后请刷新并重新应用选择，不改变宿主账号启用状态或 Key 权限</p>
+          <div class="bps-picker-grid">
+            <section class="bps-picker-section">
+              <h3>账号分组</h3>
+              <div v-if="snapshot.hostGroups.length" class="bps-picker-list">
+                <div v-for="group in snapshot.hostGroups" :key="group.id" class="bps-picker-row">
+                  <ZCheckbox :model-value="selectedGroups.includes(group.id)" :label="`${group.name}${group.enabled ? '' : '（已停用）'}`" :disabled="busy || (!group.enabled && !selectedGroups.includes(group.id))" @update:model-value="toggleGroup(group.id, $event)" />
+                  <span>{{ snapshot.hostAccounts.filter(account => account.enabled && account.groupIds.includes(group.id)).length }} 个账号</span>
+                </div>
+              </div>
+              <p v-else class="bps-muted">宿主暂无分组</p>
+            </section>
+            <section class="bps-picker-section">
+              <h3>单独添加账号</h3>
+              <ZInput v-model="hostSearch" aria-label="搜索宿主账号" placeholder="搜索账号、邮箱或分组" :disabled="busy" />
+              <div v-if="hostMatches.length" class="bps-picker-list">
+                <div v-for="account in hostMatches" :key="account.id" class="bps-picker-row">
+                  <ZCheckbox class="min-w-0" :model-value="selectedAccounts.includes(account.id)" :label="accountLabel(account)" :disabled="busy || (!account.enabled && !selectedAccounts.includes(account.id))" @update:model-value="toggleAccount(account.id, $event)" />
+                  <span v-if="!account.enabled">宿主已停用</span>
+                  <span v-else-if="byGroup(account)" :title="'单独勾选后，即使取消分组也会保留'">已由分组接入</span>
+                  <span v-else-if="!account.groupIds.length">无分组</span>
+                </div>
+              </div>
+              <p v-else class="bps-muted">{{ hostSearch.trim() ? '没有匹配的账号' : '宿主暂无 OpenAI OAuth 账号' }}</p>
+            </section>
+          </div>
+          <section class="bps-impact">
+            <div class="bps-impact-heading">
+              <strong aria-live="polite">最终生效 {{ effectiveAccounts.length }} 个账号</strong>
+              <ZButton size="small" variant="text" :disabled="busy || (!selectedGroups.length && !selectedAccounts.length)" @click="clearSelection">清空选择</ZButton>
+            </div>
+            <dl v-if="additions.length || removals.length" class="bps-change-list">
+              <div v-if="additions.length"><dt>新增 {{ additions.length }}</dt><dd>{{ additions.map(accountLabel).join('、') }}</dd></div>
+              <div v-if="removals.length"><dt>移除 {{ removals.length }}</dt><dd>{{ removals.map(accountLabel).join('、') }}</dd></div>
+            </dl>
+            <p v-else class="bps-muted">接入名单无变化</p>
+            <p v-if="removals.length" class="bps-muted">移除后恢复原通道，保留宿主登录</p>
+          </section>
+          <p class="bps-muted m-0">分组成员变化后，重新应用选择可同步接入名单</p>
         </div>
         <template #footer><ZButton :disabled="busy" @click="hostDialog = false">取消</ZButton><ZButton type="primary" :loading="busy" @click="saveSelection">应用选择（{{ effectiveAccounts.length }}）</ZButton></template>
       </ZDialog>
@@ -83,7 +189,7 @@ function expiry(value?: number | null) { return value ? `${new Date(value * 1000
             <ZFormItem v-if="adding" label="账号名称（可选）"><ZInput v-model="label" placeholder="例如：个人账号" :disabled="busy" aria-label="账号名称" /></ZFormItem>
             <p v-if="mode === 'login'" class="m-0 text-z-sm text-z-text-secondary">获取设备码后，在浏览器完成授权，插件会自动检查结果并接入账号</p>
             <div v-else class="flex flex-col gap-2"><label class="text-z-sm font-emphasis" for="oauth-file">选择独立 BPS OAuth 文件</label><input id="oauth-file" type="file" accept=".json,application/json" :disabled="busy" @change="readFile"><span class="text-z-sm text-z-text-secondary">{{ fileName || '仅接收不超过 48 KiB 的 JSON 文件，不读取 Codex 登录文件' }}</span></div>
-            <details v-if="adding" class="text-z-sm"><summary class="cursor-pointer text-z-text-secondary">模型选项</summary><div class="mt-3"><ZFormItem label="模型 ID"><ZTextarea v-model="modelsText" :rows="3" :disabled="busy" aria-label="模型 ID" /></ZFormItem><p class="mb-0 text-z-text-secondary">预填原项目示例模型，实际权限以生成结果为准，每行一个模型 ID</p></div></details>
+            <details v-if="adding" class="bps-advanced"><summary>模型选项</summary><div class="pt-3"><ZFormItem label="模型 ID，每行一个"><ZTextarea v-model="modelsText" :rows="3" :disabled="busy" aria-label="模型 ID" /></ZFormItem></div></details>
           </template>
           <template v-else-if="prompt">
             <p class="m-0 text-z-sm text-z-text-secondary">在授权页面输入下面的设备码，完成后将自动接入</p>
@@ -96,19 +202,36 @@ function expiry(value?: number | null) { return value ? `${new Date(value * 1000
         </div>
         <template #footer>
           <ZButton :disabled="busy" @click="dialog = false">{{ prompt || stage ? '稍后继续' : '取消' }}</ZButton>
-          <ZButton v-if="!prompt && !stage" type="primary" :loading="busy" :disabled="mode === 'import' && !fileContent" @click="mode === 'login' ? login() : importFile()">{{ mode === 'login' ? '获取设备码' : '导入并接入' }}</ZButton>
+          <ZButton v-if="!prompt && !stage" type="primary" :loading="busy" :disabled="(mode === 'import' && !fileContent) || (adding && (!draftModels.length || draftModels.length > 16))" @click="mode === 'login' ? login() : importFile()">{{ mode === 'login' ? '获取设备码' : '导入并接入' }}</ZButton>
           <ZButton v-else type="primary" :loading="busy" :disabled="expired" @click="poll">{{ prompt ? '我已完成授权' : '继续完成接入' }}</ZButton>
         </template>
       </ZDialog>
-      <ZDialog v-model="modelsDialog" title="模型设置" description="仅修改当前账号的模型，不改变其他账号或 Key 权限" :width="480" :close-on-click-modal="!busy">
+      <ZDialog v-model="modelsDialog" title="模型设置" :description="selected ? accountLabel(selected) : undefined" :width="540" :close-on-click-modal="!busy">
+        <div class="flex flex-col gap-4">
         <div v-if="dialogError" role="alert" class="mb-3 text-z-error-text">{{ dialogError }}</div>
-        <ZFormItem label="模型 ID，每行一个"><ZTextarea v-model="modelsText" :rows="5" :disabled="busy" aria-label="模型 ID，每行一个" /></ZFormItem>
-        <div v-if="availableModelSuggestions.length" class="mt-2 flex flex-wrap gap-2">
-          <ZButton v-for="model in availableModelSuggestions" :key="model" size="small" :disabled="busy" @click="addModel(model)">添加 {{ model }}</ZButton>
+        <div class="bps-picker-section">
+          <h3>常用模型 <span class="bps-muted">{{ draftModels.length }} / 16</span></h3>
+          <div class="bps-picker-list">
+            <div v-for="model in suggestedModels" :key="model" class="bps-picker-row">
+              <ZCheckbox :model-value="draftModels.includes(model)" :label="model" :disabled="busy || (!draftModels.includes(model) && draftModels.length >= 16)" @update:model-value="toggleModel(model)" />
+              <span v-if="model === 'gpt-6.2-astra' || model === 'gpt-6.2-sol'">支持 max</span>
+            </div>
+          </div>
         </div>
-        <template #footer><ZButton :disabled="busy" @click="modelsDialog = false">取消</ZButton><ZButton type="primary" :loading="busy" @click="saveModels">保存</ZButton></template>
+        <div v-if="customModels.length" class="bps-picker-section">
+          <h3>自定义模型</h3>
+          <div class="bps-picker-list">
+            <div v-for="model in customModels" :key="model" class="bps-picker-row"><code>{{ model }}</code><ZButton size="small" variant="text" :disabled="busy" :aria-label="`移除 ${model}`" @click="toggleModel(model)">移除</ZButton></div>
+          </div>
+        </div>
+        <details class="bps-advanced">
+          <summary>批量编辑模型 ID</summary>
+          <div class="pt-3"><ZFormItem label="模型 ID，每行一个"><ZTextarea v-model="modelsText" :rows="4" :disabled="busy" aria-label="模型 ID，每行一个" /></ZFormItem></div>
+        </details>
+        <p v-if="!draftModels.length || draftModels.length > 16" class="m-0 text-z-sm text-z-warning-text">请选择 1–16 个模型</p>
+        </div>
+        <template #footer><ZButton :disabled="busy" @click="modelsDialog = false">取消</ZButton><ZButton type="primary" :loading="busy" :disabled="!draftModels.length || draftModels.length > 16" @click="saveModels">保存</ZButton></template>
       </ZDialog>
-      </fieldset>
     </main>
   </ZConfigProvider>
 </template>

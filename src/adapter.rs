@@ -94,6 +94,17 @@ pub async fn execute(
     .to_string();
     let prepared = protocol::prepare(&call.payload, &call.request.upstream_model, &scope, replay)?;
     let profile = client_profile();
+    let headers = bps_headers(&credentials, &profile);
+    match config.transport {
+        Transport::WebSocket => open_websocket(&call.host, prepared, headers, profile).await,
+        Transport::HttpSse => open_http_sse(&call.host, prepared, headers).await,
+    }
+}
+
+pub(crate) fn bps_headers(
+    credentials: &auth::Credentials,
+    profile: &Value,
+) -> Vec<(String, Vec<u8>)> {
     let mut headers = vec![
         (
             "authorization".into(),
@@ -105,7 +116,7 @@ pub async fn execute(
         ),
         (
             "x-openai-account-id".into(),
-            credentials.account_id.into_bytes(),
+            credentials.account_id.as_bytes().to_vec(),
         ),
         ("x-basispoints-auth-mode".into(), b"chatgpt".to_vec()),
         ("origin".into(), b"https://bps.openai.com".to_vec()),
@@ -118,10 +129,7 @@ pub async fn execute(
             .iter()
             .map(|(key, value)| (key.clone(), value.as_str().unwrap().as_bytes().to_vec())),
     );
-    match config.transport {
-        Transport::WebSocket => open_websocket(&call.host, prepared, headers, profile).await,
-        Transport::HttpSse => open_http_sse(&call.host, prepared, headers).await,
-    }
+    headers
 }
 
 async fn open_websocket(
@@ -234,7 +242,7 @@ async fn open_http_sse(
     ))
 }
 
-async fn read_rejection(body: &mut HostHttpBody) -> Vec<u8> {
+pub(crate) async fn read_rejection(body: &mut HostHttpBody) -> Vec<u8> {
     let collected = tokio::time::timeout(Duration::from_secs(5), async {
         let mut bytes = Vec::new();
         while let Some(chunk) = body.read().await? {

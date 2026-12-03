@@ -1,26 +1,25 @@
-## BPS 原生插件 v0.2.4
+## BPS 原生插件 v0.2.5
 
-本版仅提供 BPS 上游适配。
+本版更新了 BPS 管理界面和保存后的刷新流程。
 
-- 在 **BPS 账号管理 → BPS 上游传输** 可以选择 WebSocket 或 HTTP/SSE，默认使用 WebSocket
-- 在 **模型设置** 可以添加 `gpt-6.2-astra` 和 `gpt-6.2-sol`，插件按原模型 ID 请求 BPS
-- 两个 GPT‑6.2 模型支持 `low`、`medium`、`high`、`xhigh` 和 `max`，默认 `medium`。两种传输均原样发送 `max`，并拒绝 `ultra`
-- 支持按请求启用 BPS 文本搜索，保留搜索来源和引用，并支持 `parallel_tool_calls`
+- 账号、模型和登录状态集中显示。上游传输放在独立区域，保存前可取消更改
+- 接入时可按账号、邮箱或分组搜索，并预览新增和移除的账号
+- 常用模型可直接勾选，保留自定义模型和批量编辑。独立设备授权可以稍后继续
+- 保存模型、账号接入范围或传输方式后，管理页会尝试自动重开。自动刷新未完成时会显示手动刷新提示
+- 账号行可发起一次真实 HTTP/SSE 模型测试。发送会消耗所选账号的额度
+- 本版仅提供 BPS，保留 WebSocket、HTTP/SSE 和 GPT‑6.2 `max` 档支持
 
 ### 安装
 
 下载与 **Codex Proxy RS 宿主** 匹配的安装包及 `.sha256`。
 
-- Linux x86_64 `local.bps-0.2.4-x86_64-unknown-linux-gnu.tar.gz`
-- Linux ARM64 `local.bps-0.2.4-aarch64-unknown-linux-gnu.tar.gz`
+- Linux x86_64 `local.bps-0.2.5-x86_64-unknown-linux-gnu.tar.gz`
+- Linux ARM64 `local.bps-0.2.5-aarch64-unknown-linux-gnu.tar.gz`
 
-在宿主插件管理中上传安装包，或使用 GitHub 来源 `LanQin996/cpr-plugin-bps` 安装。GitHub 自动生成的 Source code 归档不是插件安装包。
+在宿主插件管理中上传 `.tar.gz`，在已有 BPS 实例上切换到 `0.2.5`。
 
 声明兼容宿主 `>=3.33.0, <4.0.0`，需要清单 v2、RPC v7、management v2 和 upstream_adapter v5。
 
-更新后选择并启用 v0.2.4，现有账号、分组选择和模型设置可以继续使用。
+### 验证自动刷新
 
-### 当前边界
-
-- 本地测试使用模拟宿主和 BPS，真实账号的模型权限与 `max` 是否可用以 BPS 实际响应为准
-- 生成请求需要完整历史
+对一个账号实际修改模型列表并保存。页面重新打开后，直接再次进入「模型设置」，确认刚保存的模型仍在。重复保存同一设置会沿用当前会话。

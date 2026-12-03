@@ -1,4 +1,5 @@
 import { applyTheme, createTheme } from '@codex-proxy/ui/theme'
+import { accountLabel } from './api'
 import type { Account, Bridge, HostAccount, HostSelection, Onboarding, Snapshot, Transport } from './api'
 
 export function installPreview(): boolean {
@@ -32,12 +33,21 @@ export function installPreview(): boolean {
     async openExternal() { /* 模拟宿主确认，不打开真实授权页面 */ },
     async request(input) {
       await new Promise(resolve => setTimeout(resolve, 80))
-      if (stale) { console.error('Stale management target requested'); return answer({ error: { message: '插件页面版本已变更，正在刷新' } }, 409) }
+      if (stale) {
+        if (input.method !== 'GET' || input.path !== 'api/snapshot') throw new Error('管理请求使用了旧会话')
+        console.info('Preview requested a new management session')
+        if (params.has('refresh-error')) throw new Error('模拟宿主未能刷新管理会话')
+        stale = false
+        return answer(snapshot())
+      }
       const body = input.body ? JSON.parse(input.body) : {}
       if (params.has('error')) return answer({ error: { message: '模拟网络错误，请检查宿主连接' } }, 502)
       const selected = () => accounts.find(account => account.id === body.accountId)
       switch (input.path) {
         case 'api/snapshot': return answer(snapshot())
+        case 'api/accounts/test':
+          if (!selected()?.models.includes(body.model) || params.has('probe-error')) return answer({ error: { message: 'BPS HTTP 403：模型不可用（模拟）' } }, 502)
+          return answer({ text: `模拟回复：OK · ${body.model} · ${'effort' in body ? body.effort : '未指定推理强度'}`, truncated: false })
         case 'api/transport': {
           if (body.transport !== 'websocket' && body.transport !== 'http_sse') return answer({ error: { message: '无效的上游传输' } }, 400)
           const changed = transport !== body.transport
@@ -48,8 +58,17 @@ export function installPreview(): boolean {
           const changed = JSON.stringify(hostSelection) !== JSON.stringify(body)
           hostSelection = body
           const effective = nativeAccounts.filter(account => account.enabled && (body.accountIds.includes(account.id) || account.groupIds.some(id => body.groupIds.includes(id))))
-          accounts = accounts.filter(account => account.credentialSource !== 'host')
-          accounts.push(...effective.map(account => ({ id: account.id, label: account.label, models: ['gpt-6-astra'], credentialSource: 'host' as const, auth: { configured: true, valid: true, status: 'host_managed', message: '使用宿主 OAuth，刷新由宿主管理，BPS 权限尚未验证' } })))
+          const previous = new Map(accounts.filter(account => account.credentialSource === 'host').map(account => [account.id, account]))
+          accounts = [
+            ...accounts.filter(account => account.credentialSource !== 'host'),
+            ...effective.map(account => previous.get(account.id) ?? {
+              id: account.id,
+              label: accountLabel(account),
+              models: ['gpt-6-astra'],
+              credentialSource: 'host' as const,
+              auth: { configured: true, valid: true, status: 'host_managed', message: '使用宿主 OAuth，刷新由宿主管理，BPS 权限尚未验证' },
+            }),
+          ]
           return published('connected', changed)
         }
         case 'api/accounts/use-host': {

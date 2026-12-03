@@ -17,6 +17,78 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), message: Message, payload:
 }
 
 #[tokio::test]
+async fn management_probe_pins_account_and_omits_unspecified_upstream_reasoning() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cpr-plugin-bps"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut writer = child.stdin.take().unwrap();
+        let mut reader = child.stdout.take().unwrap();
+        send(&mut writer, Message::Hello { handshake: Handshake {
+            protocol_version: PROTOCOL_VERSION, artifact_sha256: "a".repeat(64), plugin_id: PLUGIN_ID.into(),
+            instance_id: "probe".into(), generation: 1, incarnation: "process".into(),
+            configuration: json!({"accounts":[{"accountId":"other","models":["m"]},{"accountId":"chosen","models":["m","gpt-6.2-sol"]}]}),
+            contributes: manifest().unwrap().contributes,
+        }}, vec![]).await;
+        assert!(matches!(read_frame(&mut reader).await.unwrap().message, Message::Ready {..}));
+        for (id, model, effort, expected) in [(1, "gpt-6.2-sol", None, 200), (3, "gpt-6.2-sol", Some("max"), 502), (5, "m", Some("max"), 400), (7, "unlisted", None, 400)] {
+            let mut body = json!({"accountId":"chosen","model":model,"input":"只回复 OK"});
+            if let Some(effort) = effort { body["effort"] = json!(effort); }
+            let request = ManagementRequest { method:"POST".into(),path:"api/accounts/test".into(),query:String::new(),content_type:Some("application/json".into()),
+                headers:vec![gateway_plugin_sdk::call::middleware::MiddlewareHeader{name:"authorization".into(),value:b"Bearer fixture-admin".to_vec()}]};
+            let context = CallContext {request:None,call_id:id,instance_id:"probe".into(),generation:1,incarnation:"process".into(),stage:Stage::Management,timeout_ms:5000,resource_stream:false,resource_scope_id:format!("scope-{id}"),request_id:None,attempt_id:None,account_id:None,credential_revision:None};
+            send(&mut writer,Message::Call{id,method:"management.handle".into(),context,params:serde_json::to_value(request).unwrap()},body.to_string().into_bytes()).await;
+            let mut sent = 0;
+            loop {
+                let frame = read_frame(&mut reader).await.unwrap();
+                match frame.message {
+                    Message::Suspend{..} | Message::CallbackConsumed{..} => {},
+                    Message::Resume{id,epoch} => send(&mut writer,Message::Resumed{id,epoch},vec![]).await,
+                    Message::Callback{id: callback,method,params,..} => {
+                        assert_ne!(expected,400,"invalid input must not touch credentials or the network");
+                        let (result, payload) = match method.as_str() {
+                            "host.auth.get_runtime" => {
+                                assert_eq!(serde_json::from_slice::<Value>(&frame.payload).unwrap()["account_id"],"chosen");
+                                (json!({}),json!({"account_id":"chosen","provider_id":"openai","credential_revision":7,"name":"","authentication_kind":"api_key","enabled":true,"credential_state":"ready","has_refresh_token":false}).to_string().into_bytes())
+                            },
+                            "host.state.get" => (json!({"record":{"version":1,"schema_version":1,"value":{"access_token":"probe-secret","account_id":"upstream"}}}),vec![]),
+                            "host.http.account" => {
+                                sent += 1;
+                                assert_eq!(params["account_id"],"chosen"); assert_eq!(params["credential_revision"],7);
+                                assert_eq!(params["request"]["url"],"https://bps.openai.com/basispoints/api/responses");
+                                let upstream:Value=serde_json::from_slice(&frame.payload).unwrap();
+                                assert_eq!(upstream["model"],model);
+                                assert_eq!(upstream.get("reasoning_effort"), effort.map(|v|json!(v)).as_ref());
+                                (json!({"status":200,"http_version":"HTTP/1.1","stream":"s","headers":[["content-type",b"text/event-stream".to_vec()]],"trailers":[]}),vec![])
+                            },
+                            "host.http.stream_read" => {
+                                let event = if expected == 200 { json!({"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}}) }
+                                            else { json!({"type":"response.failed","response":{"error":{"message":"denied: probe-secret"}}}) };
+                                (json!({"eof":false}), format!("data: {event}\n\n").into_bytes())
+                            },
+                            "host.http.stream_close" => (json!({}),vec![]),
+                            _=>panic!("Unexpected probe callback: {method}"),
+                        };
+                        send(&mut writer,Message::Result{id:callback,result},payload).await;
+                    },
+                    Message::Result{result,..} => {
+                        let response:ManagementResponse=serde_json::from_value(result).unwrap();
+                        let data:Value=serde_json::from_slice(&frame.payload).unwrap();
+                        assert_eq!(response.status,expected,"{data}");
+                        assert_eq!(sent,usize::from(expected!=400));
+                        if expected==200 {assert_eq!(data,json!({"text":"OK","truncated":false}));}
+                        if expected==502 {assert_eq!(data["error"]["message"],"denied: [已隐藏]");}
+                        break;
+                    },
+                    other=>panic!("Unexpected frame: {other:?}"),
+                }
+            }
+        }
+        send(&mut writer,Message::Shutdown,vec![]).await;
+        assert!(child.wait().await.unwrap().success());
+    }).await.expect("Probe fixture timed out");
+}
+
+#[tokio::test]
 async fn import_from_empty_installation_creates_account_and_updates_only_its_instance() {
     tokio::time::timeout(Duration::from_secs(15),async {
         let mut child=Command::new(env!("CARGO_BIN_EXE_cpr-plugin-bps")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
